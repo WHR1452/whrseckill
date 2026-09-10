@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # ----------------------- 后端：Django + DRF 测试 -----------------------
+  backend:
+    runs-on: ubuntu-latest
+    # 测试依赖 MySQL（业务库）+ Redis（缓存 / 秒杀库存 / 限流），与本地 docker-compose 一致。
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: whrseckill
+          TZ: Asia/Shanghai
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    env:
+      # 覆盖 settings.py 的默认值，指向 CI service（均为 127.0.0.1）。
+      DB_HOST: 127.0.0.1
+      DB_PORT: 3306
+      DB_NAME: whrseckill
+      DB_USER: root
+      DB_PASSWORD: root
+      DJANGO_REDIS_URL: redis://127.0.0.1:6379/0
+      CELERY_BROKER_URL: redis://127.0.0.1:6379/3
+      CELERY_RESULT_BACKEND: redis://127.0.0.1:6379/4
+      SECKILL_SIGN_SECRET: ci-test-secret
+      SECRET_KEY: ci-test-secret-key-not-for-prod
+      # 保持 DEBUG=True，避免生产密钥校验在测试环境抛错。
+      DEBUG: 'True'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      # mysqlclient 需要本地 MySQL 客户端开发库才能编译/加载。
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc default-libmysqlclient-dev pkg-config build-essential python3-dev
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run tests
+        run: python -m pytest -q
+
+  # ----------------------- 前端：Vue3 + Vite 构建 -----------------------
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        # 仓库若无 package-lock.json，回退到 npm install。
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+
+      - name: Build
+        run: npm run build

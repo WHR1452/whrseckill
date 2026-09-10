@@ -1,0 +1,290 @@
+# ============================================================
+#  WhrSeckill Docker Compose 编排
+#  使用方式（二选一）：
+#    方式 A（推荐，生产）：cp .env.example .env.prod 后填写真实值，
+#                         docker compose --env-file .env.prod up -d --build
+#    方式 B（零配置，开发）：直接 docker compose up -d --build
+#                    （未提供 .env 时使用下方内置开发默认值，无需任何配置文件）
+#  说明：未提供 .env 时，MySQL/Redis 使用内置开发默认值；
+#        生产务必通过 .env.prod 注入真实密钥与域名（密钥不会打进镜像，见 .dockerignore）。
+#  架构：nginx 唯一公网入口(80) → 反向代理 /api、/admin 到 backend(Gunicorn)，
+#        并直接托管前端 SPA 静态资源与 backend 收集的 /static、/media。
+#  生产灰度/回滚约定：将各服务 build 改为固定 tag 镜像（如 whrseckill-backend:1.2.3），
+#        灰度用新旧 tag 并存，回滚只需切回旧 tag；DB 迁移幂等于 web 启动命令中执行。
+# ============================================================
+
+x-backend-env: &backend-env
+  DJANGO_SETTINGS_MODULE: whrseckill.settings
+  SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
+  SECKILL_SIGN_SECRET: ${SECKILL_SIGN_SECRET:-change-me-in-production}
+  # DEBUG 默认 True（开箱即用 / 本地演示）；生产请在 .env 设 DEBUG=False 并替换 SECRET_KEY
+  DEBUG: "${DEBUG:-True}"
+  SECURE_SSL_REDIRECT: "False"
+  ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost,127.0.0.1}
+  DB_HOST: db
+  DB_PORT: 3306
+  DB_NAME: ${DB_NAME:-whrseckill}
+  DB_USER: root
+  DB_PASSWORD: ${DB_PASSWORD:-123456}
+  DJANGO_REDIS_URL: redis://redis:6379/0
+  REDIS_CACHE_DB: "1"
+  SECKILL_REDIS_URL: redis://redis:6379/0
+  SECKILL_REDIS_DB: "5"
+  CELERY_BROKER_URL: redis://redis:6379/3
+  CELERY_RESULT_BACKEND: redis://redis:6379/4
+  # 前端跨域与 CSRF 受信来源：经 .env.prod（docker compose --env-file）注入；
+  # 缺省回退本地，保证本地 docker 也能跑。生产必须填真实前端域名，否则浏览器跨域被拒。
+  CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+  CSRF_TRUSTED_ORIGINS: ${CSRF_TRUSTED_ORIGINS:-}
+
+services:
+
+  # ----------------------------------------------------------
+  #  Django 后端（Gunicorn，仅容器内部可达，不暴露公网）
+  # ----------------------------------------------------------
+  backend:
+    build: .
+    image: whrseckill-backend:latest
+    container_name: whrseckill-backend
+    restart: unless-stopped
+    cpuset: "2-6"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *backend-env
+      # CPU 绑定：核心 2-6（5 核），Gunicorn 5 workers × 32 threads = 160 DB 连接。
+      # 雪花 worker_id 由各进程在 fork 后从 Redis 注册表领取全局唯一逻辑 id。
+      GUNICORN_WORKERS: "${GUNICORN_WORKERS:-5}"
+      GUNICORN_THREADS: "${GUNICORN_THREADS:-32}"
+    # 启动命令交由镜像 ENTRYPOINT(/app/entrypoint.sh) 处理：
+    # 等待 MySQL → migrate → seed(幂等) → collectstatic → gunicorn（见 deploy/entrypoint.sh / gunicorn.conf.py）。
+    # 不再在此用 command: 覆盖，避免覆盖 Dockerfile 的 ENTRYPOINT。
+    volumes:
+      - static_data:/app/staticfiles
+      - media_data:/app/media
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - whrseckill-net
+    healthcheck:
+      # 打专属轻量 /health/ 端点，仅验证 Gunicorn 已就绪、不依赖 DB/Redis，
+      # 杜绝「假阳性不健康」（/metrics/ 依赖 prometheus_client、DB 抖动会误判）。
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      # 首次部署需 migrate + collectstatic + seed，放宽至 120s 避免依赖它的服务起不来
+      start_period: 120s
+
+  # ----------------------------------------------------------
+  #  Celery Worker（异步下单、库存补偿、熔断恢复等）
+  # ----------------------------------------------------------
+  celery-worker:
+    build: .
+    image: whrseckill-backend:latest
+    container_name: whrseckill-worker
+    restart: unless-stopped
+    cpuset: "12-13"
+    entrypoint: ["celery", "-A", "whrseckill", "worker", "-l", "info", "--concurrency=2"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *backend-env
+      # celery-worker 不再硬编码 worker_id：每个 prefork 子进程在 worker_process_init 时
+      # 从 Redis 注册表（seckill:wid:*）领取全局唯一逻辑 id（见 apps/seckill/tasks.py）。
+    volumes:
+      - media_data:/app/media
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "celery", "-A", "whrseckill", "inspect", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    networks:
+      - whrseckill-net
+
+  # ----------------------------------------------------------
+  #  Celery Beat（定时任务调度；调度文件落在 logs/celerybeat）
+  # ----------------------------------------------------------
+  celery-beat:
+    build: .
+    image: whrseckill-backend:latest
+    container_name: whrseckill-beat
+    restart: unless-stopped
+    cpuset: "14-15"
+    entrypoint: ["sh", "-c", "mkdir -p logs/celerybeat && celery -A whrseckill beat -l info"]
+    env_file:
+      - path: .env
+        required: false
+    environment: *backend-env
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks:
+      - whrseckill-net
+
+  # ----------------------------------------------------------
+  #  秒杀 Stream 常驻消费者（多实例模式，各绑一个 CPU 核心）
+  #  --instances=5 启动 5 个子进程，--cpuset-start=7 绑定核心 7-11
+  #  每个子进程从 Redis worker_id 池领取独立的雪花 ID（防订单号碰撞）
+  #  Redis Consumer Group 自动将消息分发到不同 consumer，不会重复消费。
+  #  扩容：改 --instances 和 cpuset 范围即可（如 --instances=10 --cpuset-start=7）
+  # ----------------------------------------------------------
+  seckill-consumer:
+    build: .
+    image: whrseckill-backend:latest
+    container_name: whrseckill-seckill-consumer
+    restart: unless-stopped
+    cpuset: "7-11"
+    entrypoint: ["python", "manage.py", "run_stream_consumer", "--instances=5", "--cpuset-start=7"]
+    env_file:
+      - path: .env
+        required: false
+    environment: *backend-env
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks:
+      - whrseckill-net
+
+  # ----------------------------------------------------------
+  #  Flower（Celery 监控面板；完全内网，不暴露公网端口）
+  #  公网唯一入口是 nginx(80)，flower 因此不映射端口。本地查看方式二选一：
+  #    ① SSH 隧道：ssh -L 5555:localhost:5555 user@<服务器> 后浏览器开 localhost:5555
+  #    ② 临时映射：docker compose run -p 127.0.0.1:5555:5555 flower
+  # ----------------------------------------------------------
+  flower:
+    build: .
+    image: whrseckill-backend:latest
+    container_name: whrseckill-flower
+    restart: unless-stopped
+    cpuset: "14-15"
+    entrypoint: ["celery", "-A", "whrseckill", "flower", "--port=5555", "--basic-auth=${FLOWER_AUTH:-admin:changeme}"]
+    env_file:
+      - path: .env
+        required: false
+    environment: *backend-env
+    depends_on:
+      redis:
+        condition: service_started
+    networks:
+      - whrseckill-net
+
+  # ----------------------------------------------------------
+  #  Vue 前端（多阶段构建，dist 固化进镜像，自带 nginx 托管 SPA）
+  #  说明：dist 直接打进镜像，不再依赖 frontend_dist 命名卷共享，
+  #        根治「docker compose up --build 仍是旧 dist」的卷遮蔽问题。
+  #        API/静态反代仍由顶层 nginx 统一处理（见 deploy/nginx/nginx.conf）。
+  # ----------------------------------------------------------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.frontend
+    image: whrseckill-frontend:latest
+    container_name: whrseckill-frontend
+    restart: unless-stopped
+    cpuset: "14-15"
+    # 不直接对外：仅内部网络暴露 80，由顶层 nginx 反代 SPA 请求
+    expose:
+      - "80"
+    networks:
+      - whrseckill-net
+
+  # ----------------------------------------------------------
+  #  Nginx 反向代理（唯一公网入口，处理 SPA / 静态 / API 转发）
+  # ----------------------------------------------------------
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: whrseckill-nginx
+    restart: unless-stopped
+    cpuset: "14-15"
+    ports:
+      - "80:80"
+    volumes:
+      - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - static_data:/var/www/static:ro
+      - media_data:/var/www/media:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+    networks:
+      - whrseckill-net
+
+  # ----------------------------------------------------------
+  #  MySQL 8.0
+  # ----------------------------------------------------------
+  db:
+    image: mysql:8.0
+    container_name: whrseckill-db
+    restart: unless-stopped
+    cpuset: "1"
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:-123456}
+      MYSQL_DATABASE: ${DB_NAME:-whrseckill}
+    # 不映射任何端口到宿主机：MySQL 完全隐藏在内网，仅容器间通过 db:3306 互访；
+    # 公网唯一入口是 nginx(80)。如需进库操作：
+    # docker compose exec db mysql -uroot -p${DB_PASSWORD:-123456} ${DB_NAME:-whrseckill}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    networks:
+      - whrseckill-net
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-p${DB_PASSWORD:-123456}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --innodb-buffer-pool-size=256M
+      - --max-connections=500
+
+  # ----------------------------------------------------------
+  #  Redis 7（无密码，仅容器内部访问；如需更强安全请加 --requirepass）
+  # ----------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: whrseckill-redis
+    restart: unless-stopped
+    cpuset: "0"
+    # 不映射端口到宿主机：Redis 仅容器内部访问，避免实例暴露公网被非法读写。
+    volumes:
+      - redis_data:/data
+    networks:
+      - whrseckill-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  mysql_data:
+    driver: local
+  redis_data:
+    driver: local
+  static_data:
+    driver: local
+  media_data:
+    driver: local
+
+networks:
+  whrseckill-net:
+    driver: bridge

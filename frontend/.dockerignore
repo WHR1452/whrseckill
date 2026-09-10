@@ -1,0 +1,13 @@
+# 前端镜像构建上下文排除项（优化 docker build 上下文大小，避免把宿主冗余拷进镜像）
+node_modules
+dist
+dist-verify
+.git
+.gitignore
+*.log
+npm-debug.log*
+.DS_Store
+.vscode
+.idea
+Dockerfile*
+docker-compose*

@@ -1,0 +1,26 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# 密钥文件禁止打进镜像（改用 docker compose --env-file .env.prod 注入容器环境变量）
+.env
+.env.local
+.env.prod
+.env.dev
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Runtime data
+media/
+staticfiles/
+celerybeat-schedule.*
+*.log
+
+# Tooling / metadata
+.workbuddy/
+.git/
+.gitignore
